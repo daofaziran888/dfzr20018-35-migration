@@ -18,7 +18,14 @@
 │   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
 │   ├── app/services/<key>.py    每个模块独立领域逻辑
 │   ├── app/services/base.py     共享服务骨架
-│   └── app/store.py          内存数据仓库与示例数据
+│   ├── app/migration/           溯源版本核验单与旧清单迁移子系统
+│   │   ├── formats.py          旧/新清单版次识别与原列名映射（保留原始行）
+│   │   ├── storage.py          mv_* 表持久化（清单/行/签领台账/转换/回执/核验单）
+│   │   ├── service.py          三方核对、复用冲突裁决、幂等签领、回执与核验单
+│   │   ├── demo.py             与迁移叙述同构的开箱演示场景
+│   │   └── router.py           /api/migration/** 等接口（含多组路径别名）
+│   ├── tests/                  迁移核验验收测试（pytest）
+│   └── app/store.py            内存数据仓库与示例数据
 ├── .gitignore
 └── docker-compose.yml
 ```
@@ -68,6 +75,62 @@ npm run dev
 | 退货处理 | `return_order` | 退货单 | 退货原因、退货数量、申请日期 |
 | 行情监测 | `price_trend` | 行情数据 | 药材品种、市场报价、报价日期 |
 | 产量年报 | `annual_output` | 年报统计 | 统计年度、总产量公斤、平均亩产 |
+
+## 溯源版本核验与旧清单迁移
+
+迁移期旧客户端依赖旧版版本字段（`清单版本=V1`）与原列名（`旧溯源码`、`箱号`、`批次号`、`签领时间`…），
+新客户端依赖 `文件版次/schema_version=V2` 与新列名（`溯源码`、`实际发运箱`、`关联检测报告`…）。
+后端在 18 个业务模块之外新增 `app/migration/` 子系统（独立 `mv_*` 表，复用同一个 SQLite 库），
+前端新增「版本核验迁移」工作台（路由 `/migration`）。
+
+业务规则：
+
+- 旧清单始终按原列名读取，原始行与原文快照永久保留；缺少来源仓储批次的行标 `待核`
+  （原因 `MISSING_SOURCE_BATCH`），**绝不根据码文本或其他行猜测批次**。
+- 同一旧码文本被不同批次复用时按组裁决：已有库管确认绑定且批次一致的第一条认作
+  「已确认特定货物」（`CODE_CONFIRMED_BINDING`），其余出现行追加
+  `CODE_REUSED_CROSS_BATCH`，码进入 `codes_to_recheck`、箱留待核对。
+- 新格式逐行核对 **码（trace_code 档案）× 实际发运箱（mv_shipment_boxes 箱单）×
+  关联检测报告（quality_test）**；任一不一致即阻断，箱状态为 `held`（留箱核对）。
+- 签领台账以 `(发运范围, 箱, 码)` 与显式签领凭据做幂等去重：同一签领经旧、新两种文件
+  重提只在发运端认一次，重提挂到原签领的 `resubmissions`，原清单内容与签领时间不改写。
+- 新格式切换生成转换单（`CV-*`，状态 `已启用`）与版次回执；撤回转换只把转换单置为
+  `已撤回`，清单、核验行、签领记录全部保留（回执带 `preserved_records`）。
+- `GET /api/migration/verification-sheet?shipment_id=...` 生成**溯源版本核验单**
+  （`TVV-*`），汇总 `signed`（实际签领，含原始列与签领时间）、`continuable_boxes`
+  （能继续的箱）、`pending/held`（仍待核）、`codes_to_recheck`（需要补核的码）与回执清单。
+- 每次提交/切换/撤回都出具 `RC-*` 回执，回执内分 `version_receipt`（采用的文件版次）、
+  `box_receipts`（逐箱决定）、`code_receipts`（逐码补核原因）、`sign_receipts`（签领去重）。
+
+主要接口（均兼容多组别名，如 `/api/trace-verification/sheet`、`/api/manifests/ingest`）：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `POST /api/migration/manifests` | 提交清单（JSON 对象/数组、`text/csv` 原文或 `multipart` 文件；可带 `shipment_id`、`format`、`edition`、`confirmations`、`actual_boxes`） |
+| `GET /api/migration/manifests` / `GET /api/migration/manifests/{id}` | 清单列表 / 详情（含行与回执） |
+| `POST /api/migration/sign` | 车队签领认录（幂等，重复返回 `duplicate:true`） |
+| `GET /api/migration/verification-sheet` / `POST /api/migration/verification-sheet` | 生成/刷新溯源版本核验单 |
+| `GET /api/migration/sheets` / `GET /api/migration/sheets/{no}` | 核验单列表 / 详情 |
+| `POST /api/migration/conversions` / `POST /api/migration/switch` | 新格式切换（出具三段回执） |
+| `POST /api/migration/conversions/{id}/rollback` | 撤回转换（不删已办记录，幂等） |
+| `POST /api/migration/code-confirmations` | 登记旧码文本→特定货物/批次的确认 |
+| `POST /api/migration/shipments/{shipment_id}/boxes` | 登记实际发运箱单（码/报告对照） |
+| `GET /api/migration/receipts[/{no}]` | 回执列表 / 详情 |
+| `GET /api/migration/state` | 子系统状态快照（前端工作台使用） |
+
+开箱演示场景范围号 `SHIP-MIG-20261205`：含两条被不同批次复用的旧码文本（`OLD-CODE-DUP-77`
+第一条已确认党参片 WARE-001、第二条 WARE-002 待补核；`OLD-CODE-DUP-88` 跨 WARE-002/WARE-003
+均待补核）、缺来源行 `OLD-CODE-MISS-04`、新格式
+`BOX-HQ-12` 码箱不符与 `BOX-DG-21` 报告链不符，以及 `BOX-DS-01` 旧新重提去重；
+预置核验单号 `TVV-DEMO-20261205-01`。
+
+测试：
+
+```bash
+cd backend
+.venv/bin/pip install -r requirements.txt pytest httpx   # 验收测试依赖
+.venv/bin/python -m pytest tests/ -v
+```
 
 ## 约定
 
